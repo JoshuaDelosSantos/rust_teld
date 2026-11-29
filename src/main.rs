@@ -2,6 +2,8 @@ use std::process::ExitCode;
 
 use env_logger::Env;
 
+pub mod daemon;
+
 fn main() -> ExitCode {
     initialize_logging();
 
@@ -21,11 +23,16 @@ fn initialize_logging() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("Telemetry daemon starting");
 
-    // TODO: Load and validate daemon configuration.
+    let config = daemon::config::Config::default();
+    log::info!(
+        "Configuration loaded (socket={})",
+        config.socket_path.display()
+    );
+
+    // TODO: Load runtime overrides and validate daemon configuration.
     // TODO: Bind the Unix socket and apply its configured permissions.
     // TODO: Serve client requests until graceful shutdown is requested.
 
     log::warn!("Daemon workflow is not implemented yet");
     Ok(())
 }
-
