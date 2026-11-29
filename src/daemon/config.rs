@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub const SOCKET_PATH: &str = "/run/telemetry.sock";
+pub const SOCKET_PATH: &str = "/run/telemetry/telemetry.sock";
 pub const SOCKET_PERMS: u32 = 0o660;
 pub const MAX_CONNECTIONS: usize = 10;
 pub const SAMPLE_INTERVAL_MS: u64 = 100;
