@@ -1,0 +1,21 @@
+[Unit]
+Description=System Telemetry Daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=docker
+ExecStart=/usr/local/bin/_rust_teld
+SyslogIdentifier=_rust_teld
+Restart=always
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=true
+ReadWritePaths=/run
+MemoryLimit=100M
+CPUQuota=20%
+
+[Install]
+WantedBy=multi-user.target
