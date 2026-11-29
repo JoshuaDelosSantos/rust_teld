@@ -5,7 +5,7 @@ After=local-fs.target
 [Service]
 Type=simple
 User=root
-Group=docker
+Group=root
 ExecStart=/usr/local/bin/_rust_teld
 SyslogIdentifier=_rust_teld
 Restart=always
