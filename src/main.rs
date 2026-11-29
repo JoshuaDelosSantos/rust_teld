@@ -1,6 +1,10 @@
-use std::process::ExitCode;
+use std::{
+    process::ExitCode,
+    sync::{atomic::AtomicBool, Arc},
+};
 
 use env_logger::Env;
+use signal_hook::{consts::SIGTERM, flag};
 
 pub mod daemon;
 
@@ -30,9 +34,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // TODO: Load runtime overrides and validate daemon configuration.
-    // TODO: Bind the Unix socket and apply its configured permissions.
-    // TODO: Serve client requests until graceful shutdown is requested.
 
-    log::warn!("Daemon workflow is not implemented yet");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let _sigterm_handler = flag::register(SIGTERM, Arc::clone(&shutdown))?;
+    daemon::socket::serve(&config, &shutdown)?;
+
+    log::info!("Daemon stopped");
     Ok(())
 }
