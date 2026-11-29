@@ -4,8 +4,10 @@ After=local-fs.target
 
 [Service]
 Type=simple
-User=root
-Group=root
+User=telemetry
+Group=telemetry
+RuntimeDirectory=telemetry
+RuntimeDirectoryMode=0750
 ExecStart=/usr/local/bin/_rust_teld
 SyslogIdentifier=_rust_teld
 Restart=always
@@ -13,7 +15,7 @@ RestartSec=5
 ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=true
-ReadWritePaths=/run
+ReadWritePaths=/run/telemetry
 MemoryLimit=100M
 CPUQuota=20%
 
