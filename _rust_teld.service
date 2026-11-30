@@ -8,6 +8,7 @@ User=telemetry
 Group=telemetry
 RuntimeDirectory=telemetry
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
 ExecStart=/usr/local/bin/_rust_teld
 SyslogIdentifier=_rust_teld
 Restart=always
