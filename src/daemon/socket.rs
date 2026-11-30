@@ -19,30 +19,19 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     config::Config,
-    metrics::{read_cpu_metrics, read_memory_metrics, CPUMetrics, MemoryMetrics},
-    validation::{validate_cpu_metrics, validate_memory_metrics},
+    metrics::{read_snapshot, Snapshot},
+    validation::validate_memory_metrics,
 };
 
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+// Bounds idle wakeups (10 per second) and the worst-case shutdown delay.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const SNAPSHOT_QUERY: &str = "snapshot";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClientRequest {
     query: String,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Query {
-    Cpu,
-    Memory,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum MetricsResponse {
-    Cpu(CPUMetrics),
-    Memory(MemoryMetrics),
 }
 
 #[derive(Serialize)]
@@ -141,24 +130,21 @@ fn handle_connection(mut stream: UnixStream, config: &Config) -> io::Result<()> 
     stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
 
-    let query = match read_query(&mut stream, config.read_buffer_size) {
-        Ok(query) => query,
-        Err(error) => {
-            log::warn!("Rejected telemetry socket request: {error}");
-            return write_response(
-                &mut stream,
-                &ErrorResponse {
-                    error: "invalid request",
-                },
-                config.max_response_size,
-            );
-        }
-    };
+    if let Err(error) = read_query(&mut stream, config.read_buffer_size) {
+        log::warn!("Rejected telemetry socket request: {error}");
+        return write_response(
+            &mut stream,
+            &ErrorResponse {
+                error: "invalid request",
+            },
+            config.max_response_size,
+        );
+    }
 
-    match collect_metrics(query, config) {
+    match collect_snapshot(config) {
         Ok(response) => write_response(&mut stream, &response, config.max_response_size),
         Err(error) => {
-            log::error!("Failed to collect {query:?} metrics: {error}");
+            log::error!("Failed to collect snapshot: {error}");
             write_response(
                 &mut stream,
                 &ErrorResponse {
@@ -170,7 +156,7 @@ fn handle_connection(mut stream: UnixStream, config: &Config) -> io::Result<()> 
     }
 }
 
-fn read_query(stream: &mut UnixStream, max_size: usize) -> io::Result<Query> {
+fn read_query(stream: &mut UnixStream, max_size: usize) -> io::Result<()> {
     let mut request = Vec::with_capacity(max_size.min(256));
     let max_read = u64::try_from(max_size)
         .unwrap_or(u64::MAX)
@@ -194,32 +180,20 @@ fn read_query(stream: &mut UnixStream, max_size: usize) -> io::Result<Query> {
     let request: ClientRequest = serde_json::from_slice(&request)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
 
-    match request.query.as_str() {
-        "cpu" => Ok(Query::Cpu),
-        "memory" => Ok(Query::Memory),
-        _ => Err(io::Error::new(
+    if request.query == SNAPSHOT_QUERY {
+        Ok(())
+    } else {
+        Err(io::Error::new(
             ErrorKind::InvalidInput,
             "Unsupported telemetry query",
-        )),
+        ))
     }
 }
 
-fn collect_metrics(
-    query: Query,
-    config: &Config,
-) -> Result<MetricsResponse, Box<dyn Error + Send + Sync>> {
-    match query {
-        Query::Cpu => {
-            let metrics = read_cpu_metrics(config)?;
-            validate_cpu_metrics(&metrics, config)?;
-            Ok(MetricsResponse::Cpu(metrics))
-        }
-        Query::Memory => {
-            let metrics = read_memory_metrics(config)?;
-            validate_memory_metrics(&metrics, config)?;
-            Ok(MetricsResponse::Memory(metrics))
-        }
-    }
+fn collect_snapshot(config: &Config) -> Result<Snapshot, Box<dyn Error + Send + Sync>> {
+    let snapshot = read_snapshot(config)?;
+    validate_memory_metrics(&snapshot.memory, config)?;
+    Ok(snapshot)
 }
 
 fn write_response<T: Serialize>(
@@ -346,20 +320,32 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_supported_queries() {
+    fn accepts_only_the_snapshot_query() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        client.write_all(b"{\"query\":\"memory\"}\n").unwrap();
+        client.write_all(b"{\"query\":\"snapshot\"}\n").unwrap();
 
-        assert!(matches!(
-            read_query(&mut server, 128).unwrap(),
-            Query::Memory
-        ));
+        assert!(read_query(&mut server, 128).is_ok());
+    }
+
+    #[test]
+    fn rejects_legacy_and_unknown_queries() {
+        for query in ["cpu", "memory", "other"] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            client
+                .write_all(format!("{{\"query\":\"{query}\"}}\n").as_bytes())
+                .unwrap();
+
+            assert_eq!(
+                read_query(&mut server, 128).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]
     fn rejects_oversized_requests() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        client.write_all(b"{\"query\":\"memory\"}\n").unwrap();
+        client.write_all(b"{\"query\":\"snapshot\"}\n").unwrap();
 
         assert_eq!(
             read_query(&mut server, 8).unwrap_err().kind(),
@@ -368,30 +354,54 @@ mod tests {
     }
 
     #[test]
-    fn serves_validated_memory_as_json() {
+    fn serves_validated_snapshot_as_json() {
+        let stat_path = temporary_path("stat");
         let meminfo_path = temporary_path("meminfo");
+        fs::write(&stat_path, "cpu  10 2 3 40 5 0 1 0 0 0\ncpu0 1 1 1 1\n").unwrap();
         fs::write(
             &meminfo_path,
             "MemTotal: 1024000 kB\nMemAvailable: 512000 kB\n",
         )
         .unwrap();
         let config = Config {
+            proc_stat_path: stat_path.clone(),
             proc_meminfo_path: meminfo_path.clone(),
             ..Config::default()
         };
         let (mut client, server) = UnixStream::pair().unwrap();
-        client.write_all(b"{\"query\":\"memory\"}\n").unwrap();
+        client.write_all(b"{\"query\":\"snapshot\"}\n").unwrap();
 
         handle_connection(server, &config).unwrap();
 
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with('\n'));
+        assert!(response.len() <= config.max_response_size);
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(value["memory_used_mb"], 500);
-        assert_eq!(value["memory_available_mb"], 500);
-        assert_eq!(value["memory_percent"], 50.0);
-        assert!(value.get("Memory").is_none());
+        assert_eq!(value["cpu"]["user_ticks"], 12);
+        assert_eq!(value["cpu"]["system_ticks"], 4);
+        assert_eq!(value["cpu"]["idle_ticks"], 45);
+        assert_eq!(value["memory"]["memory_used_mb"], 500);
+        assert_eq!(value["memory"]["memory_available_mb"], 500);
+        assert_eq!(value["memory"]["memory_percent"], 50.0);
+        fs::remove_file(stat_path).unwrap();
         fs::remove_file(meminfo_path).unwrap();
+    }
+
+    #[test]
+    fn reports_a_generic_error_when_metrics_cannot_be_read() {
+        let config = Config {
+            proc_stat_path: temporary_path("missing_stat"),
+            ..Config::default()
+        };
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"{\"query\":\"snapshot\"}\n").unwrap();
+
+        handle_connection(server, &config).unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert_eq!(response, "{\"error\":\"failed to collect metrics\"}\n");
     }
 
     #[test]
