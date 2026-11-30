@@ -1,19 +1,19 @@
 use std::{
     fs,
     io::{self, ErrorKind},
-    thread,
-    time::Duration,
 };
 
 use serde::Serialize;
 
 use super::config::Config;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CPUMetrics {
-    pub cpu_user_percent: f64,
-    pub cpu_system_percent: f64,
-    pub cpu_idle_percent: f64,
+/// Cumulative CPU time since boot, in kernel ticks. Callers derive percentages
+/// from the difference between two snapshots, so the tick unit cancels out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CpuCounters {
+    pub user_ticks: u64,
+    pub system_ticks: u64,
+    pub idle_ticks: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -23,35 +23,17 @@ pub struct MemoryMetrics {
     pub memory_percent: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CpuCounters {
-    user: u64,
-    system: u64,
-    idle: u64,
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub cpu: CpuCounters,
+    pub memory: MemoryMetrics,
 }
 
-pub fn read_cpu_metrics(config: &Config) -> io::Result<CPUMetrics> {
-    if config.sample_interval_ms == 0 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "CPU sample interval must be greater than zero",
-        ));
-    }
+pub fn read_snapshot(config: &Config) -> io::Result<Snapshot> {
+    let cpu = parse_cpu_counters(&fs::read_to_string(&config.proc_stat_path)?)?;
+    let memory = parse_memory_metrics(&fs::read_to_string(&config.proc_meminfo_path)?)?;
 
-    let first = read_cpu_counters(&config.proc_stat_path)?;
-    thread::sleep(Duration::from_millis(config.sample_interval_ms));
-    let second = read_cpu_counters(&config.proc_stat_path)?;
-    calculate_cpu_metrics(first, second)
-}
-
-pub fn read_memory_metrics(config: &Config) -> io::Result<MemoryMetrics> {
-    let contents = fs::read_to_string(&config.proc_meminfo_path)?;
-    parse_memory_metrics(&contents)
-}
-
-fn read_cpu_counters(path: &std::path::Path) -> io::Result<CpuCounters> {
-    let contents = fs::read_to_string(path)?;
-    parse_cpu_counters(&contents)
+    Ok(Snapshot { cpu, memory })
 }
 
 fn parse_cpu_counters(contents: &str) -> io::Result<CpuCounters> {
@@ -76,36 +58,11 @@ fn parse_cpu_counters(contents: &str) -> io::Result<CpuCounters> {
 
     let field = |index: usize| values.get(index).copied().unwrap_or(0);
 
+    // Guest time is already included in user time, so fields 8 and 9 are ignored.
     Ok(CpuCounters {
-        user: checked_sum([field(0), field(1)])?,
-        system: checked_sum([field(2), field(5), field(6), field(7)])?,
-        idle: checked_sum([field(3), field(4)])?,
-    })
-}
-
-fn calculate_cpu_metrics(previous: CpuCounters, current: CpuCounters) -> io::Result<CPUMetrics> {
-    let user = current
-        .user
-        .checked_sub(previous.user)
-        .ok_or_else(|| invalid_data("CPU user counter decreased"))?;
-    let system = current
-        .system
-        .checked_sub(previous.system)
-        .ok_or_else(|| invalid_data("CPU system counter decreased"))?;
-    let idle = current
-        .idle
-        .checked_sub(previous.idle)
-        .ok_or_else(|| invalid_data("CPU idle counter decreased"))?;
-    let total = checked_sum([user, system, idle])?;
-
-    if total == 0 {
-        return Err(invalid_data("CPU counters did not advance between samples"));
-    }
-
-    Ok(CPUMetrics {
-        cpu_user_percent: percentage(user, total),
-        cpu_system_percent: percentage(system, total),
-        cpu_idle_percent: percentage(idle, total),
+        user_ticks: checked_sum([field(0), field(1)])?,
+        system_ticks: checked_sum([field(2), field(5), field(6), field(7)])?,
+        idle_ticks: checked_sum([field(3), field(4)])?,
     })
 }
 
@@ -172,29 +129,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn calculates_cpu_percentages_from_counter_deltas() {
-        let previous = parse_cpu_counters("cpu 100 0 100 700 100 0 0 0\n").unwrap();
-        let current = parse_cpu_counters("cpu 120 0 130 840 110 0 0 0\n").unwrap();
-
-        let metrics = calculate_cpu_metrics(previous, current).unwrap();
+    fn groups_cpu_counters_into_user_system_and_idle() {
+        let counters =
+            parse_cpu_counters("cpu 100 5 100 700 100 1 2 3 9 9\ncpu0 1 1 1 1\n").unwrap();
 
         assert_eq!(
-            metrics,
-            CPUMetrics {
-                cpu_user_percent: 10.0,
-                cpu_system_percent: 15.0,
-                cpu_idle_percent: 75.0,
+            counters,
+            CpuCounters {
+                user_ticks: 105,
+                system_ticks: 106,
+                idle_ticks: 800,
             }
         );
     }
 
     #[test]
-    fn rejects_cpu_counters_that_decrease() {
-        let previous = parse_cpu_counters("cpu 100 0 100 700\n").unwrap();
-        let current = parse_cpu_counters("cpu 90 0 100 700\n").unwrap();
-
+    fn rejects_incomplete_or_overflowing_cpu_counters() {
         assert_eq!(
-            calculate_cpu_metrics(previous, current).unwrap_err().kind(),
+            parse_cpu_counters("cpu 1 2 3\n").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            parse_cpu_counters(&format!("cpu {} 1 0 0\n", u64::MAX))
+                .unwrap_err()
+                .kind(),
             ErrorKind::InvalidData
         );
     }
