@@ -4,10 +4,10 @@
 
 `_rust_teld` is a small Linux service for reading basic, whole-system telemetry. It currently provides:
 
-- CPU usage
+- CPU time counters (cumulative, so usage is worked out from the difference between two readings)
 - Memory usage
 
-Other local programs can ask for these metrics through a Unix socket. The daemon runs in the background and starts automatically with the system once enabled.
+Other local programs can ask for these through a Unix socket with a single `snapshot` query. The daemon runs in the background and starts automatically with the system once enabled.
 
 ## Where it lives in the system
 
@@ -19,7 +19,7 @@ After setup, the files are installed in these locations:
 | systemd service definition | `/etc/systemd/system/_rust_teld.service` |
 | Runtime socket | `/run/telemetry/telemetry.sock` |
 
-The socket is temporary runtime data; systemd recreates its `/run/telemetry` directory when the service starts. The service runs as the dedicated `telemetry` user and group, not as root.
+The socket is temporary runtime data. systemd creates `/run/telemetry` when the service starts and keeps it across restarts (`RuntimeDirectoryPreserve=restart`), so clients holding a mount of the directory keep working. The service runs as the dedicated `telemetry` user and group, not as root.
 
 ## How to download
 
@@ -60,10 +60,10 @@ Check that it is running:
 sudo systemctl status _rust_teld.service --no-pager
 ```
 
-For example, query memory over the socket:
+For example, request a snapshot over the socket:
 
 ```sh
-printf '{"query":"memory"}\n' | sudo -u telemetry nc -U /run/telemetry/telemetry.sock
+printf '{"query":"snapshot"}\n' | sudo -u telemetry nc -U /run/telemetry/telemetry.sock
 ```
 
-The response is JSON. Change `"memory"` to `"cpu"` to request CPU usage. If the `nc` command is not installed, add it with `sudo apt install netcat-openbsd`.
+The response is one line of JSON with cumulative CPU tick counters (`user_ticks`, `system_ticks`, `idle_ticks`) and memory usage. To get CPU usage, take two snapshots and divide each counter's difference by the total difference. The older `cpu` and `memory` queries no longer exist. If the `nc` command is not installed, add it with `sudo apt install netcat-openbsd`.
